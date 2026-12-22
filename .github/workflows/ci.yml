@@ -1,0 +1,47 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --bin cpu-guard
+      - run: cargo build --release
+      - name: Instalar e remover
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\install.ps1
+          if (-not (Get-ScheduledTask cpu-guard)) { throw 'tarefa ausente' }
+          if (-not (Test-Path "$env:ProgramFiles\cpu-guard\cpu-guard.exe")) { throw 'exe ausente' }
+          .\install.ps1 -Remover
+          if (Get-ScheduledTask cpu-guard -ErrorAction SilentlyContinue) { throw 'tarefa sobrou' }
+          if (Test-Path "$env:ProgramFiles\cpu-guard") { throw 'pasta sobrou' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpu-guard
+          path: |
+            target/release/cpu-guard.exe
+            install.ps1
+  # Cada teste satura a CPU, então cada um recebe uma máquina só dele.
+  carga:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        teste:
+          - saturated_machine_is_brought_below_the_limit_and_then_restored
+          - everything_is_released_when_the_load_ends
+          - crash_is_undone_by_the_next_run
+          - child_born_during_the_intervention_is_restored_too
+          - observe_mode_changes_nothing
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release --test windows -- --exact ${{ matrix.teste }} --nocapture

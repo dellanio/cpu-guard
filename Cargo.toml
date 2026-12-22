@@ -1,0 +1,22 @@
+[package]
+name = "cpu-guard"
+version = "0.1.0"
+edition = "2021"
+description = "Sentinela leve para Windows que impede a CPU de travar o computador"
+license = "MIT"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
