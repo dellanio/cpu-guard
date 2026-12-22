@@ -13,6 +13,13 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --bin cpu-guard
       - run: cargo build --release
+      - name: Conferir que o exe é portátil
+        shell: pwsh
+        run: |
+          $exe = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('target/release/cpu-guard.exe'))
+          $dlls = [regex]::Matches($exe, '[\w.-]+\.dll', 'IgnoreCase').Value | Sort-Object -Unique
+          "DLLS: $($dlls -join ', ')"
+          if ($dlls -match 'vcruntime|msvcp|api-ms-win-crt') { throw 'depende do runtime do Visual C++' }
       - name: Instalar e remover
         shell: powershell
         run: |

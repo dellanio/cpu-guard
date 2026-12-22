@@ -1,0 +1,3 @@
+# Embute o runtime do Visual C++: o .exe roda sem instalar mais nada.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
