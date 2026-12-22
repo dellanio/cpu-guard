@@ -162,6 +162,12 @@ fn everything_is_released_when_the_load_ends() {
     let full = state(quiet).0;
     let hogs = lab.saturate();
     let mut guard = lab.guard();
+    for _ in 0..24 {
+        let (a, t) = (cpu_time(quiet), Instant::now());
+        let total = total_cpu(Duration::from_millis(500));
+        let own = (cpu_time(quiet) - a).as_secs_f64() / t.elapsed().as_secs_f64() * 100.0;
+        println!("DIAG total={total:.0}% quieto={own:.0}% de um núcleo estado={:x?} vivo={}", state(quiet), lab.children[0].try_wait().unwrap().is_none());
+    }
     lab.wait("limitar", 14, || state(quiet).0 != full);
     for c in lab.children.iter_mut().filter(|c| hogs.contains(&c.id())) {
         c.kill().unwrap();
