@@ -250,7 +250,7 @@ pub fn stop_running_instance() -> Result<(), &'static str> {
     let Some(event) = Handle::new(open()) else {
         return match unsafe { GetLastError() } {
             ERROR_FILE_NOT_FOUND => Err("o cpu-guard não está rodando"),
-            _ => Err("sem permissão; execute como administrador"),
+            code => { eprintln!("código {code}"); Err("sem permissão; execute como administrador") }
         };
     };
     unsafe { SetEvent(event.0) };

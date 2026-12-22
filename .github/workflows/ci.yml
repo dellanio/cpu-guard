@@ -42,6 +42,7 @@ jobs:
           - crash_is_undone_by_the_next_run
           - child_born_during_the_intervention_is_restored_too
           - observe_mode_changes_nothing
+          - only_one_instance_runs_and_stop_explains_itself
     steps:
       - uses: actions/checkout@v7
       - run: cargo test --release --test windows -- --exact ${{ matrix.teste }} --nocapture
