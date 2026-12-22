@@ -132,9 +132,11 @@ fn saturated_machine_is_brought_below_the_limit_and_then_restored() {
     let mut lab = Lab::new("full");
     let hogs = lab.saturate();
     let full = state(hogs[0]).0;
-    sleep(Duration::from_secs(3));
-    let before = total_cpu(Duration::from_secs(3));
-    assert!(before > 95.0, "a carga não saturou a máquina: {before:.0}%");
+    let mut before = 0.0;
+    lab.wait("carga saturar a máquina", 40, || {
+        before = total_cpu(Duration::from_secs(3));
+        before > 95.0
+    });
     assert!(hogs.iter().all(|p| state(*p) == (full, NORMAL)), "{:x?}", state(hogs[0]));
 
     let started = Instant::now();
