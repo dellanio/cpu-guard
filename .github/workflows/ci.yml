@@ -9,7 +9,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --bin cpu-guard
       - run: cargo build --release
@@ -23,7 +23,7 @@ jobs:
           .\install.ps1 -Remover
           if (Get-ScheduledTask cpu-guard -ErrorAction SilentlyContinue) { throw 'tarefa sobrou' }
           if (Test-Path "$env:ProgramFiles\cpu-guard") { throw 'pasta sobrou' }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cpu-guard
           path: |
@@ -43,5 +43,5 @@ jobs:
           - child_born_during_the_intervention_is_restored_too
           - observe_mode_changes_nothing
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: cargo test --release --test windows -- --exact ${{ matrix.teste }} --nocapture
