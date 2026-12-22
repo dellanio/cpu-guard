@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
 use windows_sys::Win32::System::Threading::{
-    GetPriorityClass, GetProcessAffinityMask, GetProcessTimes, GetSystemTimes, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetPriorityClass, GetProcessAffinityMask, GetProcessTimes, GetSystemTimes,
+    OpenProcess, SetPriorityClass, HIGH_PRIORITY_CLASS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 const EXE: &str = env!("CARGO_BIN_EXE_cpu-guard");
@@ -32,6 +32,8 @@ struct Lab {
 impl Lab {
     fn new(name: &str) -> Self {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // Sem isto, a carga deixaria o próprio teste sem CPU.
+        unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
         let dir = std::env::temp_dir().join(format!("cpu-guard-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("cpu-guard")).unwrap();

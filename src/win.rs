@@ -35,7 +35,8 @@ struct Handle(HANDLE);
 
 impl Handle {
     fn new(raw: HANDLE) -> Option<Self> {
-        (!raw.is_null()).then_some(Self(raw))
+        // `then`, não `then_some`: descartar um Handle nulo sobrescreveria GetLastError.
+        (!raw.is_null()).then(|| Self(raw))
     }
 }
 
@@ -228,8 +229,10 @@ pub struct Instance {
 
 impl Instance {
     pub fn acquire() -> Option<Self> {
+        // Fora da expressão: liberar memória antes de GetLastError poderia alterá-lo.
+        let name = wide(INSTANCE_MUTEX);
         unsafe {
-            let mutex = Handle::new(CreateMutexW(null(), 0, wide(INSTANCE_MUTEX).as_ptr()))?;
+            let mutex = Handle::new(CreateMutexW(null(), 0, name.as_ptr()))?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 return None;
             }
@@ -246,11 +249,12 @@ impl Instance {
 
 /// Pede à instância ativa que desfaça tudo e saia; espera ela terminar.
 pub fn stop_running_instance() -> Result<(), &'static str> {
-    let open = || unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide(STOP_EVENT).as_ptr()) };
+    let name = wide(STOP_EVENT);
+    let open = || unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
     let Some(event) = Handle::new(open()) else {
         return match unsafe { GetLastError() } {
             ERROR_FILE_NOT_FOUND => Err("o cpu-guard não está rodando"),
-            code => { eprintln!("código {code}"); Err("sem permissão; execute como administrador") }
+            _ => Err("sem permissão; execute como administrador"),
         };
     };
     unsafe { SetEvent(event.0) };
