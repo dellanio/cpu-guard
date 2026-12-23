@@ -172,6 +172,10 @@ fn everything_is_released_when_the_load_ends() {
     lab.wait("soltar sozinho", 30, || state(quiet) == (full, NORMAL));
     stop();
     guard.wait().unwrap();
+    // data, ações, processos, segundos...
+    let stats = fs::read_to_string(lab.dir.join("cpu-guard/estatisticas.txt")).unwrap();
+    let day: Vec<f64> = stats.trim().split(' ').skip(1).map(|n| n.parse().unwrap()).collect();
+    assert!(day[0] >= 1.0 && day[1] >= 1.0 && day[2] > 0.0, "{stats}");
 }
 
 #[test]

@@ -2,29 +2,39 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::{self, Config};
 use crate::journal::{Entry, Journal, BELOW_NORMAL};
 use crate::policy::{self, Action, Governor, Usage};
+use crate::stats::Stats;
+use crate::tray::Tray;
 use crate::win::{self, CpuTimes, Instance, Process, ProcessInfo};
 
 const TICK: Duration = Duration::from_secs(1);
-const MAX_LOG_BYTES: u64 = 1_000_000;
 const IDLE_PRIORITY: u32 = 0x40;
 
 struct Log(PathBuf);
 
 impl Log {
     fn write(&self, message: &str) {
-        if fs::metadata(&self.0).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        let now = win::local_time();
+        if self.expired(&now).unwrap_or(false) {
             let _ = fs::rename(&self.0, self.0.with_extension("old.log"));
         }
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.0) {
-            let _ = writeln!(f, "{} {message}", win::local_time());
+            let _ = writeln!(f, "{now} {message}");
         }
+    }
+
+    fn expired(&self, now: &str) -> std::io::Result<bool> {
+        let file = fs::File::open(&self.0)?;
+        let bytes = file.metadata()?.len();
+        let mut first = String::new();
+        BufReader::new(file).read_line(&mut first)?;
+        Ok(policy::log_expired(&first, now, bytes))
     }
 }
 
@@ -65,6 +75,10 @@ struct Sentinel {
     lowered: HashMap<u32, String>,
     /// PIDs já citados no log nesta intervenção.
     reported: HashSet<u32>,
+    /// PIDs limitados nesta intervenção.
+    limited: HashSet<u32>,
+    stats: Stats,
+    stats_path: PathBuf,
 }
 
 pub fn run(instance: &Instance, dir: &Path, force_observe: bool) {
@@ -91,12 +105,16 @@ pub fn run(instance: &Instance, dir: &Path, force_observe: bool) {
     let release = policy::effective_release(config.release, cores, reserved);
     let mut governor = Governor::new(config.limit, release, config.hot_secs, config.cool_secs);
 
+    let stats_path = dir.join("estatisticas.txt");
     let mut s = Sentinel {
         journal_path: dir.join("estado.txt"),
         system_mask,
         journal: Journal::default(),
         lowered: HashMap::new(),
         reported: HashSet::new(),
+        limited: HashSet::new(),
+        stats: Stats::decode(&fs::read_to_string(&stats_path).unwrap_or_default()),
+        stats_path,
         config,
         log,
     };
@@ -107,6 +125,7 @@ pub fn run(instance: &Instance, dir: &Path, force_observe: bool) {
         if s.config.observe { ", somente observando" } else { "" }
     ));
 
+    let tray = Tray::start();
     let mask = policy::limited_mask(system_mask, reserved);
     let mut buffer = Vec::new();
     let mut before: Option<Snapshot> = None;
@@ -124,6 +143,10 @@ pub fn run(instance: &Instance, dir: &Path, force_observe: bool) {
         };
         last_cpu = cpu;
         let total = busy_percent(a, b);
+        let today = win::today();
+        if !s.limited.is_empty() {
+            s.stats.held(&today, dt, total);
+        }
 
         // Com a máquina tranquila, nem lista os processos.
         let current = (total >= release).then(|| Snapshot {
@@ -139,6 +162,7 @@ pub fn run(instance: &Instance, dir: &Path, force_observe: bool) {
             s.favor_foreground(now);
         }
         before = current;
+        tray.show(s.stats.tooltip(&today, !s.limited.is_empty()), s.stats.summary(&today));
     }
     s.release("encerrando");
     s.log.write("encerrado");
@@ -192,20 +216,32 @@ impl Sentinel {
         }
         let changed = self.limit(&hogs, &created, true);
         if !changed.is_empty() {
-            self.report(total, "limitou", &changed);
+            self.record(total, "limitou", &changed);
             return;
         }
         // Não sobrou ninguém em segundo plano: a janela em uso cede os núcleos
         // reservados, mas mantém a prioridade.
         let changed = self.limit(&front, &created, false);
         if !changed.is_empty() {
-            self.report(total, "reservou núcleos da janela em uso", &changed);
+            self.record(total, "reservou núcleos da janela em uso", &changed);
         }
     }
 
-    fn limit(&mut self, targets: &[&Usage], created: &HashMap<u32, u64>, lower: bool) -> Vec<String> {
+    /// Conta cada processo uma vez por intervenção, mesmo que ele precise ser limitado de novo.
+    fn record(&mut self, total: f64, verb: &str, changed: &[&Usage]) {
+        let today = win::today();
+        if self.limited.is_empty() {
+            self.stats.acted(&today, total);
+        }
+        let fresh = changed.iter().filter(|p| self.limited.insert(p.pid)).count();
+        self.stats.limited(&today, fresh as u32);
+        self.save_stats();
+        self.report(total, verb, &changed.iter().map(|p| label(p)).collect::<Vec<_>>());
+    }
+
+    fn limit<'a>(&mut self, targets: &[&'a Usage], created: &HashMap<u32, u64>, lower: bool) -> Vec<&'a Usage> {
         let mut opened = Vec::new();
-        for target in targets {
+        for &target in targets {
             let Some(&born) = created.get(&target.pid) else { continue };
             let Some(process) = Process::open(target.pid, born) else {
                 if self.reported.insert(target.pid) {
@@ -243,7 +279,7 @@ impl Sentinel {
                 any = true;
             }
             if any {
-                changed.push(label(target));
+                changed.push(target);
             }
         }
         changed
@@ -302,12 +338,17 @@ impl Sentinel {
             }
         }
         let _ = fs::remove_file(&self.journal_path);
+        self.limited.clear();
+        self.save_stats();
         self.log.write(&format!("soltou {restored} processos ({reason})"));
     }
 
     fn save_journal(&self) -> bool {
-        let temp = self.journal_path.with_extension("tmp");
-        fs::write(&temp, self.journal.encode()).and_then(|_| fs::rename(&temp, &self.journal_path)).is_ok()
+        replace(&self.journal_path, &self.journal.encode())
+    }
+
+    fn save_stats(&self) {
+        replace(&self.stats_path, &self.stats.encode());
     }
 
     fn report(&self, total: f64, verb: &str, who: &[String]) {
@@ -319,6 +360,33 @@ impl Sentinel {
     }
 }
 
+/// Troca o arquivo de uma vez: uma queda no meio não o deixa pela metade.
+fn replace(path: &Path, text: &str) -> bool {
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, text).and_then(|_| fs::rename(&temp, path)).is_ok()
+}
+
 fn label(p: &Usage) -> String {
     format!("{} (pid {}, {:.0}%)", p.name, p.pid, p.cpu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_older_than_a_week_becomes_the_previous_one() {
+        let dir = std::env::temp_dir().join(format!("cpu-guard-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (current, previous) = (dir.join("cpu-guard.log"), dir.join("cpu-guard.old.log"));
+        fs::write(&current, "2026-01-01 10:00:00 antigo\n").unwrap();
+        let log = Log(current.clone());
+        log.write("primeira");
+        log.write("segunda");
+        let (new, old) = (fs::read_to_string(&current).unwrap(), fs::read_to_string(&previous).unwrap_or_default());
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(old, "2026-01-01 10:00:00 antigo\n");
+        assert_eq!(new.lines().count(), 2, "{new}");
+        assert!(new.contains("primeira") && new.contains("segunda"), "{new}");
+    }
 }

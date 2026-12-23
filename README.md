@@ -26,7 +26,16 @@ Ele passa a iniciar com o Windows. Para remover: `powershell -ExecutionPolicy By
 
 ## Usar
 
-Log e configuração ficam em `%LOCALAPPDATA%\cpu-guard`. Para acompanhar ao vivo:
+Um escudo verde fica perto do relógio (se não aparecer, está na setinha **^**; arraste-o para fora). Passe o mouse para ver a situação e clique para ver o resumo de hoje e dos últimos 7 dias:
+
+```
+Agiu 40 vezes e limitou 240 processos, por 2 h 13 min.
+CPU: 97% ao agir, 84% em média depois.
+```
+
+Um processo limitado em duas ocasiões conta duas vezes.
+
+Log e configuração ficam em `%LOCALAPPDATA%\cpu-guard`. O log recomeça a cada 7 dias e o anterior fica em `cpu-guard.old.log`. Para acompanhar ao vivo:
 
 ```powershell
 Get-Content "$env:LOCALAPPDATA\cpu-guard\cpu-guard.log" -Wait -Encoding UTF8
