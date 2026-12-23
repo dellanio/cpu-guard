@@ -37,7 +37,8 @@ impl Governor {
         Self { limits, hot: 0.0, cool: 0.0, busy: 0.0, calm: 0.0, peak: false, locked: false }
     }
 
-    pub fn locked(&self) -> bool {
+    #[cfg(test)]
+    fn locked(&self) -> bool {
         self.locked
     }
 
@@ -154,6 +155,27 @@ pub fn summary(usage: &[Usage], total: f64, top: usize) -> String {
     parts.join(", ")
 }
 
+/// Conta os dias desde 1970 a partir de um texto que começa com `AAAA-MM-DD`.
+pub fn day_number(date: &str) -> Option<i64> {
+    let mut parts = date.get(..10)?.splitn(3, '-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Ano começando em março: o dia bissexto fica no fim.
+    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d - 719_469)
+}
+
+const LOG_DAYS: i64 = 7;
+const MAX_LOG_BYTES: u64 = 20_000_000;
+
+/// O log cobre uma semana; o tamanho é só uma trava contra crescimento anormal.
+pub fn log_expired(first_line: &str, today: &str, bytes: u64) -> bool {
+    let age = day_number(today).zip(day_number(first_line)).map(|(now, start)| now - start);
+    bytes > MAX_LOG_BYTES || age.is_some_and(|days| days >= LOG_DAYS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +283,26 @@ mod tests {
         assert_eq!(effective_release(70.0, 4, 1), 65.0);
         assert_eq!(effective_release(70.0, 2, 1), 40.0);
         assert_eq!(effective_release(70.0, 1, 0), 70.0);
+    }
+    #[test]
+    fn days_are_counted_across_months_and_leap_years() {
+        assert_eq!(day_number("1970-01-01"), Some(0));
+        assert_eq!(day_number("2026-12-22 16:28:28 iniciado"), Some(20_809));
+        let gap = |a, b| day_number(b).unwrap() - day_number(a).unwrap();
+        assert_eq!(gap("2026-12-31", "2027-01-01"), 1);
+        assert_eq!(gap("2028-02-28", "2028-03-01"), 2);
+        assert_eq!(gap("2027-02-28", "2027-03-01"), 1);
+        for bad in ["", "lixo", "2026-12", "2026-13-01", "2026-00-10", "ação ção ção"] {
+            assert_eq!(day_number(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn log_is_replaced_after_seven_days_or_when_it_grows_out_of_control() {
+        let first = "2026-12-22 16:28:28 iniciado";
+        assert!(!log_expired(first, "2026-12-22 23:00:00", 5_000_000));
+        assert!(!log_expired(first, "2026-12-28 23:59:59", 5_000_000));
+        assert!(log_expired(first, "2026-12-29 00:00:00", 10));
+        assert!(log_expired(first, "2026-12-22 23:00:00", 20_000_001));
+        assert!(!log_expired("linha sem data", "2026-12-29 00:00:00", 10));
     }
 }

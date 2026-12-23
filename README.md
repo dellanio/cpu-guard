@@ -4,14 +4,17 @@ Sentinela leve para Windows, em Rust, que impede a CPU de travar o computador. Q
 
 ## Como funciona
 
+Pense num salão de festa: quando lota, quem chega ainda entra, mas ninguém pisa na área reservada.
+
 1. A cada segundo, lê o uso total da CPU. Com a máquina tranquila, não faz mais nada.
-2. **90% ou mais por 2 segundos:** os processos em segundo plano que mais consomem perdem prioridade e deixam de usar alguns núcleos, que ficam livres para o resto do sistema (3 de 16, 2 de 8, 1 de 4).
-3. **Se não bastar:** a janela em uso também cede esses núcleos, mas mantém a prioridade.
-4. **Abaixo de 70% por 10 segundos:** tudo volta ao estado original. Com poucos núcleos, esse ponto é menor (65% com 4).
+2. **90% ou mais por 2 segundos:** liga a trava. Todos os programas deixam de usar alguns núcleos, que ficam reservados para o Windows (3 de 16, 2 de 8, 1 de 4). Os que usam 1% ou mais da CPU também perdem prioridade, menos a janela em uso.
+3. **Quem chegar depois também entra na trava:** na hora, se foi aberto por um programa já limitado, ou em cerca de 1 segundo. Não é preciso cadastrar nada.
+4. **Abaixo de 70% por 10 segundos:** devolve as prioridades. Com poucos núcleos, esse ponto é menor (65% com 4).
+5. **10 minutos de calma:** desliga a trava e tudo volta ao estado original.
 
-Ele nunca encerra processos. Explorer, processos do Windows e o terminal são protegidos, mas **o que o terminal inicia pode ser limitado**. O estado original fica gravado em disco: se o sentinela cair, a próxima execução desfaz o que ficou pendente.
+Só ficam de fora os processos essenciais do Windows, a janela do terminal (não o que roda nela) e o que o Windows não deixa alterar, como o antivírus. Ele nunca encerra processos. O estado original fica gravado em disco: se o sentinela cair, a próxima execução desfaz o que ficou pendente.
 
-O custo é tempo: com os núcleos reservados, tarefas pesadas demoram mais para terminar.
+O custo é tempo: com a trava ligada, tarefas pesadas podem demorar mais para terminar.
 
 ## Instalar
 
@@ -26,7 +29,16 @@ Ele passa a iniciar com o Windows. Para remover: `powershell -ExecutionPolicy By
 
 ## Usar
 
-Log e configuração ficam em `%LOCALAPPDATA%\cpu-guard`. Para acompanhar ao vivo:
+Um escudo verde fica perto do relógio (se não aparecer, está na setinha **^**; arraste-o para fora). Passe o mouse para ver a situação e clique para ver o resumo de hoje e dos últimos 7 dias:
+
+```
+Agiu 40 vezes e limitou 240 processos, por 2 h 13 min.
+CPU: 97% ao agir, 84% em média depois.
+```
+
+Um processo limitado em duas ocasiões conta duas vezes.
+
+Log e configuração ficam em `%LOCALAPPDATA%\cpu-guard`. O log recomeça a cada 7 dias e o anterior fica em `cpu-guard.old.log`. Para acompanhar ao vivo:
 
 ```powershell
 Get-Content "$env:LOCALAPPDATA\cpu-guard\cpu-guard.log" -Wait -Encoding UTF8

@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 const STOP_EVENT: &str = "Local\\cpu-guard-stop";
 const INSTANCE_MUTEX: &str = "Local\\cpu-guard-instance";
 
-fn wide(s: &str) -> Vec<u16> {
+pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
@@ -79,6 +79,13 @@ pub fn local_time() -> String {
             t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
         )
     }
+}
+
+/// `AAAA-MM-DD`
+pub fn today() -> String {
+    let mut now = local_time();
+    now.truncate(10);
+    now
 }
 
 pub fn free_ram_mb() -> u64 {

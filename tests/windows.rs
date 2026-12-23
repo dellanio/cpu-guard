@@ -37,10 +37,16 @@ impl Lab {
         let dir = std::env::temp_dir().join(format!("cpu-guard-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("cpu-guard")).unwrap();
-        Lab { dir, children: vec![], _serial: serial }
+        let lab = Lab { dir, children: vec![], _serial: serial };
+        lab.config("");
+        lab
     }
+    /// O próprio teste fica protegido; senão entraria na trava e tudo o que ele abrisse
+    /// depois já nasceria limitado, sem exercitar a chegada de um programa de fora.
     fn config(&self, text: &str) {
-        fs::write(self.dir.join("cpu-guard/config.txt"), text).unwrap();
+        let me = std::env::current_exe().unwrap();
+        let me = me.file_name().unwrap().to_string_lossy();
+        fs::write(self.dir.join("cpu-guard/config.txt"), format!("protegidos={me}\n{text}")).unwrap();
     }
     fn guard(&self) -> Child {
         Command::new(EXE).env("LOCALAPPDATA", &self.dir).spawn().unwrap()
@@ -49,12 +55,11 @@ impl Lab {
         fs::read_to_string(self.dir.join("cpu-guard/cpu-guard.log")).unwrap_or_default()
     }
     fn powershell(&mut self, script: &str) -> u32 {
+        self.spawn("powershell", &["-NoProfile", "-Command", script])
+    }
+    fn spawn(&mut self, program: &str, args: &[&str]) -> u32 {
         // Prioridade explícita: sem isto, herdaria a do executor de testes.
-        let child = Command::new("powershell")
-            .args(["-NoProfile", "-Command", script])
-            .creation_flags(NORMAL)
-            .spawn()
-            .unwrap();
+        let child = Command::new(program).args(args).creation_flags(NORMAL).spawn().unwrap();
         self.children.push(child);
         self.children.last().unwrap().id()
     }
@@ -160,7 +165,7 @@ fn saturated_machine_is_brought_below_the_limit_and_then_restored() {
 #[test]
 fn everything_is_released_when_the_load_ends() {
     let mut lab = Lab::new("calm");
-    lab.config("segundos_para_liberar=2");
+    lab.config("segundos_para_liberar=1\nminutos_de_trava=0.15");
     let quiet = lab.powershell("$t=(Get-Date).AddSeconds(15); while((Get-Date) -lt $t){}; Start-Sleep 120");
     let full = state(quiet).0;
     let hogs = lab.saturate();
@@ -169,9 +174,16 @@ fn everything_is_released_when_the_load_ends() {
     for c in lab.children.iter_mut().filter(|c| hogs.contains(&c.id())) {
         c.kill().unwrap();
     }
-    lab.wait("soltar sozinho", 30, || state(quiet) == (full, NORMAL));
+    // Primeiro volta a prioridade; os núcleos continuam reservados até a calma se prolongar.
+    lab.wait("fim do pico", 15, || state(quiet).1 == NORMAL);
+    assert_ne!(state(quiet).0, full, "a trava deveria durar mais que o pico");
+    lab.wait("trava desligar sozinha", 40, || state(quiet) == (full, NORMAL));
     stop();
     guard.wait().unwrap();
+    // data, ações, processos, segundos...
+    let stats = fs::read_to_string(lab.dir.join("cpu-guard/estatisticas.txt")).unwrap();
+    let day: Vec<f64> = stats.trim().split(' ').skip(1).map(|n| n.parse().unwrap()).collect();
+    assert!(day[0] >= 1.0 && day[1] >= 1.0 && day[2] > 0.0, "{stats}");
 }
 
 #[test]
@@ -225,7 +237,7 @@ fn observe_mode_changes_nothing() {
     let hogs = lab.saturate();
     let full = state(hogs[0]).0;
     let mut guard = lab.guard();
-    lab.wait("registrar", 20, || lab.log().contains("limitaria"));
+    lab.wait("registrar", 20, || lab.log().contains("ligaria a trava"));
     assert!(hogs.iter().all(|p| state(*p) == (full, NORMAL)));
     stop();
     guard.wait().unwrap();
@@ -246,4 +258,63 @@ fn only_one_instance_runs_and_stop_explains_itself() {
     assert!(guard.try_wait().unwrap().is_none(), "a primeira deveria continuar");
     stop();
     assert!(guard.wait().unwrap().success());
+}
+
+#[test]
+fn whoever_arrives_after_the_lock_is_limited_too() {
+    let mut lab = Lab::new("late");
+    let hogs = lab.saturate();
+    let full = state(hogs[0]).0;
+    // Já aberto e quase sem consumo: entra na trava, mas não perde prioridade.
+    let light = lab.spawn("ping", &["-n", "300", "127.0.0.1"]);
+    let mut guard = lab.guard();
+    lab.wait("trava ligar", 20, || state(light).0 != full);
+    assert_eq!(state(light).1, NORMAL);
+
+    let late: Vec<_> = hogs.iter().map(|_| lab.powershell("while($true){}")).collect();
+    let arrived = Instant::now();
+    lab.wait("recém-chegados entrarem", 10, || late.iter().all(|p| state(*p).0 != full));
+    let delay = arrived.elapsed().as_secs_f64();
+    sleep(Duration::from_secs(3));
+    let total = total_cpu(Duration::from_secs(8));
+    println!("RESULTADO dobro da carga={total:.0}% recém-chegados limitados em {delay:.1}s");
+    assert!(total < 90.0, "os recém-chegados lotaram a CPU: {total:.0}%");
+    stop();
+    guard.wait().unwrap();
+    assert!(late.iter().chain(&hogs).chain([&light]).all(|p| state(*p) == (full, NORMAL)));
+}
+
+#[test]
+fn protected_program_opened_by_a_limited_one_is_not_limited() {
+    let mut lab = Lab::new("vital");
+    lab.config("protegidos=ping.exe");
+    let file = lab.dir.join("filho.txt");
+    let go = lab.dir.join("ja");
+    let parent = lab.powershell(&format!(
+        "while(-not (Test-Path '{}')){{}}; \
+         $p=Start-Process ping -ArgumentList '-n','300','127.0.0.1' -NoNewWindow -PassThru; \
+         Set-Content -Path '{}' -Value $p.Id; while($true){{}}",
+        go.display(),
+        file.display()
+    ));
+    let full = state(parent).0;
+    lab.saturate();
+    let mut guard = lab.guard();
+    lab.wait("pai limitado", 30, || state(parent).0 != full);
+    fs::write(&go, "").unwrap();
+    let mut child = 0;
+    lab.wait("filho nascer", 30, || {
+        child = fs::read_to_string(&file).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        child != 0
+    });
+    let start = Instant::now();
+    while state(child) != (full, NORMAL) && start.elapsed().as_secs() < 5 {
+        sleep(Duration::from_millis(100));
+    }
+    let result = state(child);
+    let _ = Command::new("taskkill").args(["/F", "/PID", &child.to_string()]).status();
+    assert_eq!(result, (full, NORMAL));
+    assert_ne!(state(parent).0, full, "o pai deveria continuar limitado");
+    stop();
+    guard.wait().unwrap();
 }

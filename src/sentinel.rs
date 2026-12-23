@@ -2,29 +2,39 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::{self, Config};
 use crate::journal::{Entry, Journal, BELOW_NORMAL};
-use crate::policy::{self, Action, Governor, Usage};
-use crate::win::{self, CpuTimes, Instance, Process, ProcessInfo};
+use crate::policy::{self, Action, Governor, Limits, Usage};
+use crate::stats::Stats;
+use crate::tray::Tray;
+use crate::win::{self, CpuTimes, Instance, OpenError, Process, ProcessInfo};
 
 const TICK: Duration = Duration::from_secs(1);
-const MAX_LOG_BYTES: u64 = 1_000_000;
 const IDLE_PRIORITY: u32 = 0x40;
 
 struct Log(PathBuf);
 
 impl Log {
     fn write(&self, message: &str) {
-        if fs::metadata(&self.0).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        let now = win::local_time();
+        if self.expired(&now).unwrap_or(false) {
             let _ = fs::rename(&self.0, self.0.with_extension("old.log"));
         }
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.0) {
-            let _ = writeln!(f, "{} {message}", win::local_time());
+            let _ = writeln!(f, "{now} {message}");
         }
+    }
+
+    fn expired(&self, now: &str) -> std::io::Result<bool> {
+        let file = fs::File::open(&self.0)?;
+        let bytes = file.metadata()?.len();
+        let mut first = String::new();
+        BufReader::new(file).read_line(&mut first)?;
+        Ok(policy::log_expired(&first, now, bytes))
     }
 }
 
@@ -59,12 +69,17 @@ struct Sentinel {
     log: Log,
     journal_path: PathBuf,
     system_mask: usize,
-    /// Vazio (`since == 0`) quando não há intervenção em andamento.
+    /// Núcleos que continuam disponíveis para quem está na trava.
+    mask: usize,
+    /// Vazio (`since == 0`) quando a trava está desligada.
     journal: Journal,
-    /// Nomes dos processos com prioridade rebaixada, por PID.
-    lowered: HashMap<u32, String>,
-    /// PIDs já citados no log nesta intervenção.
-    reported: HashSet<u32>,
+    /// Processos já examinados desde que a trava ligou.
+    seen: HashSet<(u32, u64)>,
+    peak: bool,
+    /// Já avisou no log que não consegue gravar o estado.
+    save_failed: bool,
+    stats: Stats,
+    stats_path: PathBuf,
 }
 
 pub fn run(instance: &Instance, dir: &Path, force_observe: bool) {
@@ -89,25 +104,37 @@ pub fn run(instance: &Instance, dir: &Path, force_observe: bool) {
         .unwrap_or_else(|| policy::reserved_cores(cores, config.limit))
         .min(cores.saturating_sub(1));
     let release = policy::effective_release(config.release, cores, reserved);
-    let mut governor = Governor::new(config.limit, release, config.hot_secs, config.cool_secs);
+    let mut governor = Governor::new(Limits {
+        limit: config.limit,
+        release,
+        hot_secs: config.hot_secs,
+        cool_secs: config.cool_secs,
+        lock_secs: config.lock_secs,
+    });
 
+    let stats_path = dir.join("estatisticas.txt");
     let mut s = Sentinel {
         journal_path: dir.join("estado.txt"),
         system_mask,
+        mask: policy::limited_mask(system_mask, reserved),
         journal: Journal::default(),
-        lowered: HashMap::new(),
-        reported: HashSet::new(),
+        seen: HashSet::new(),
+        peak: false,
+        save_failed: false,
+        stats: Stats::decode(&fs::read_to_string(&stats_path).unwrap_or_default()),
+        stats_path,
         config,
         log,
     };
     s.recover();
     s.log.write(&format!(
-        "iniciado: {cores} núcleos, {reserved} reservados, age em {}%, solta em {release:.0}%{}",
+        "iniciado: {cores} núcleos, {reserved} para reservar, age em {}%, trava solta após {:.0} min de calma{}",
         s.config.limit,
+        s.config.lock_secs / 60.0,
         if s.config.observe { ", somente observando" } else { "" }
     ));
 
-    let mask = policy::limited_mask(system_mask, reserved);
+    let tray = Tray::start();
     let mut buffer = Vec::new();
     let mut before: Option<Snapshot> = None;
     let mut last_cpu = win::cpu_times();
@@ -124,23 +151,35 @@ pub fn run(instance: &Instance, dir: &Path, force_observe: bool) {
         };
         last_cpu = cpu;
         let total = busy_percent(a, b);
+        let today = win::today();
+        if s.locked() {
+            s.stats.held(&today, dt, total);
+        }
 
-        // Com a máquina tranquila, nem lista os processos.
-        let current = (total >= release).then(|| Snapshot {
+        // Com a trava desligada e a máquina tranquila, nem lista os processos.
+        let current = (s.locked() || total >= release).then(|| Snapshot {
             cpu_total: b.total,
             processes: win::processes(&mut buffer),
         });
-        match (governor.step(total, dt), &current, &before) {
-            (Action::Throttle, Some(now), Some(old)) => s.throttle(total, now, &now.usage_since(old), mask),
-            (Action::Release, ..) => s.release(&format!("CPU em {total:.0}%")),
-            _ => {}
-        }
+        let action = governor.step(total, dt);
         if let Some(now) = &current {
+            if action == Action::Peak {
+                let usage = before.as_ref().map(|old| now.usage_since(old)).unwrap_or_default();
+                s.on_peak(total, now, &usage);
+            } else if s.locked() {
+                s.lock_newcomers(now);
+            }
             s.favor_foreground(now);
         }
+        match action {
+            Action::Relax => s.relax(total),
+            Action::Unlock => s.unlock("calma prolongada"),
+            _ => {}
+        }
         before = current;
+        tray.show(s.stats.tooltip(&today, s.locked()), s.stats.summary(&today));
     }
-    s.release("encerrando");
+    s.unlock("encerrando");
     s.log.write("encerrado");
 }
 
@@ -154,13 +193,17 @@ fn busy_percent(a: CpuTimes, b: CpuTimes) -> f64 {
 }
 
 impl Sentinel {
-    /// Se a execução anterior caiu no meio de uma intervenção, desfaz o que ela deixou.
+    fn locked(&self) -> bool {
+        self.journal.since != 0
+    }
+
+    /// Se a execução anterior caiu com a trava ligada, desfaz o que ela deixou.
     fn recover(&mut self) {
         let Ok(text) = fs::read_to_string(&self.journal_path) else { return };
         match Journal::decode(&text) {
             Some(journal) => {
                 self.journal = journal;
-                self.release("execução anterior interrompida");
+                self.unlock("execução anterior interrompida");
             }
             None => {
                 let _ = fs::remove_file(&self.journal_path);
@@ -168,130 +211,185 @@ impl Sentinel {
         }
     }
 
-    fn throttle(&mut self, total: f64, now: &Snapshot, usage: &[Usage], mask: usize) {
-        let foreground = now.name_of(win::foreground_pid());
-        let me = std::process::id();
-        let created: HashMap<_, _> = now.processes.iter().map(|p| (p.pid, p.created)).collect();
-        let all: Vec<_> = policy::pick_hogs(usage, self.config.min_share, &self.config.protected, None)
-            .into_iter()
-            .filter(|p| p.pid != me)
-            .collect();
-        let (front, hogs): (Vec<_>, Vec<_>) =
-            all.into_iter().partition(|p| foreground.as_deref() == Some(p.name.to_lowercase().as_str()));
-
+    fn on_peak(&mut self, total: f64, now: &Snapshot, usage: &[Usage]) {
+        let first = !self.peak;
+        self.peak = true;
+        let who = policy::summary(usage, total, 6);
         if self.config.observe {
-            let fresh: Vec<_> = hogs.iter().filter(|p| self.reported.insert(p.pid)).map(|p| label(p)).collect();
-            if !fresh.is_empty() {
-                self.report(total, "limitaria", &fresh);
+            if first {
+                self.report(total, &format!("ligaria a trava. Quem usa: {who}"));
             }
             return;
         }
 
-        if self.journal.since == 0 {
-            self.journal = Journal { since: win::now(), mask, entries: Vec::new() };
+        let turning_on = !self.locked();
+        if turning_on {
+            self.journal = Journal { since: win::now(), mask: self.mask, entries: Vec::new() };
         }
-        let changed = self.limit(&hogs, &created, true);
-        if !changed.is_empty() {
-            self.report(total, "limitou", &changed);
-            return;
+        let (locked, denied) = self.lock_newcomers(now);
+        let lowered = self.lower_priority(now, usage);
+
+        let today = win::today();
+        if first {
+            self.stats.acted(&today, total);
         }
-        // Não sobrou ninguém em segundo plano: a janela em uso cede os núcleos
-        // reservados, mas mantém a prioridade.
-        let changed = self.limit(&front, &created, false);
-        if !changed.is_empty() {
-            self.report(total, "reservou núcleos da janela em uso", &changed);
+        self.stats.limited(&today, lowered);
+        self.save_stats();
+        if turning_on {
+            self.report(total, &format!("trava ligada em {locked} processos. Quem usa: {who}"));
+            if !denied.is_empty() {
+                self.log.write(&format!("o Windows não deixa limitar: {}", denied.join(", ")));
+            }
+        } else if first {
+            self.report(total, &format!("pico com a trava ligada. Quem usa: {who}"));
         }
     }
 
-    fn limit(&mut self, targets: &[&Usage], created: &HashMap<u32, u64>, lower: bool) -> Vec<String> {
+    /// Examina cada processo uma vez: tira os núcleos reservados de todos os que não são
+    /// protegidos e devolve aos protegidos que nasceram limitados por herança.
+    /// Devolve quantos entraram na trava e os nomes dos que o Windows não deixa mexer.
+    fn lock_newcomers(&mut self, now: &Snapshot) -> (usize, Vec<String>) {
+        let me = std::process::id();
+        let alive: HashSet<_> = now.processes.iter().map(|p| (p.pid, p.created)).collect();
         let mut opened = Vec::new();
-        for target in targets {
-            let Some(&born) = created.get(&target.pid) else { continue };
-            let Some(process) = Process::open(target.pid, born) else {
-                if self.reported.insert(target.pid) {
-                    self.log.write(&format!("sem permissão para limitar {}", label(target)));
+        let mut denied = Vec::new();
+        for info in now.processes.iter().filter(|p| p.pid != me && !self.seen.contains(&(p.pid, p.created))) {
+            let protected = self.config.protected.contains(&info.name.to_lowercase());
+            // Um protegido que já existia antes da trava não herdou nada dela.
+            if protected && info.created < self.journal.since {
+                continue;
+            }
+            let process = match Process::open(info.pid, info.created) {
+                Ok(process) => process,
+                Err(OpenError::Denied) if !protected => {
+                    denied.push(info.name.clone());
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let current = (process.affinity(), process.priority());
+            let inherited = self.journal.inherited(current.0, current.1, info.created, self.system_mask);
+            let (affinity, priority) = inherited.unwrap_or(current);
+            if protected {
+                if inherited.is_some() {
+                    process.set_affinity(affinity);
+                    process.set_priority(priority);
                 }
                 continue;
-            };
-            let known = self.journal.entries.iter().find(|e| e.pid == target.pid && e.created == born);
-            let entry = known.cloned().unwrap_or_else(|| {
-                let (affinity, priority) = (process.affinity(), process.priority());
-                let (affinity, priority) = self
-                    .journal
-                    .inherited(affinity, priority, born, self.system_mask)
-                    .unwrap_or((affinity, priority));
-                let entry = Entry { pid: target.pid, created: born, affinity, priority };
-                self.journal.entries.push(entry.clone());
-                entry
-            });
-            opened.push((target, process, entry));
-        }
-        // Grava antes de alterar: uma queda a partir daqui ainda pode ser desfeita.
-        if !opened.is_empty() && !self.save_journal() {
-            self.log.write("não consegui gravar o estado; nada foi limitado");
-            return Vec::new();
+            }
+            let lowered = priority != current.1;
+            opened.push((process, Entry { pid: info.pid, created: info.created, affinity, priority, lowered }));
         }
 
-        let mut changed = Vec::new();
-        for (target, process, entry) in opened {
-            // Afinidade 0 = processo em vários grupos de núcleos; não dá para restringir assim.
-            let wanted = entry.affinity & self.journal.mask;
-            let mut any = wanted != 0 && process.affinity() != wanted && process.set_affinity(wanted);
-            let priority = process.priority();
-            if lower && ![0, IDLE_PRIORITY, BELOW_NORMAL].contains(&priority) && process.set_priority(BELOW_NORMAL) {
-                self.lowered.insert(target.pid, target.name.to_lowercase());
-                any = true;
+        if !opened.is_empty() {
+            // Grava antes de alterar: uma queda a partir daqui ainda pode ser desfeita.
+            let known = self.journal.entries.len();
+            self.journal.entries.extend(opened.iter().map(|(_, e)| e.clone()));
+            if !self.save_journal() {
+                self.journal.entries.truncate(known);
+                return (0, denied);
             }
-            if any {
-                changed.push(label(target));
+            for (process, entry) in &opened {
+                // Afinidade 0 = processo em vários grupos de núcleos; não dá para restringir assim.
+                let wanted = entry.affinity & self.journal.mask;
+                if wanted != 0 && process.affinity() != wanted {
+                    process.set_affinity(wanted);
+                }
+            }
+            if !self.peak {
+                // Filho de um rebaixado que nasceu quando o pico já tinha acabado.
+                self.restore_priority(|_| true);
+            }
+            self.journal.prune(&alive, self.system_mask);
+        }
+        self.seen = alive;
+        denied.sort_unstable();
+        denied.dedup();
+        (opened.len(), denied)
+    }
+
+    /// Baixa a prioridade dos mais pesados, menos a janela em uso. Devolve quantos mudaram.
+    fn lower_priority(&mut self, now: &Snapshot, usage: &[Usage]) -> u32 {
+        let front = now.name_of(win::foreground_pid());
+        let heavy: HashSet<_> =
+            policy::pick_hogs(usage, self.config.min_share, &self.config.protected, front.as_deref())
+                .iter()
+                .map(|p| p.pid)
+                .collect();
+        let mut opened = Vec::new();
+        for entry in self.journal.entries.iter_mut().filter(|e| !e.lowered && heavy.contains(&e.pid)) {
+            let Ok(process) = Process::open(entry.pid, entry.created) else { continue };
+            let priority = process.priority();
+            if ![0, IDLE_PRIORITY, BELOW_NORMAL].contains(&priority) {
+                entry.priority = priority;
+                entry.lowered = true;
+                opened.push(process);
             }
         }
-        changed
+        if opened.is_empty() || !self.save_journal() {
+            return 0;
+        }
+        opened.iter().filter(|p| p.set_priority(BELOW_NORMAL)).count() as u32
+    }
+
+    /// Devolve a prioridade dos rebaixados escolhidos por `which`.
+    fn restore_priority(&mut self, which: impl Fn(&Entry) -> bool) {
+        for entry in self.journal.entries.iter_mut().filter(|e| e.lowered && which(e)) {
+            entry.lowered = false;
+            if let Ok(p) = Process::open(entry.pid, entry.created) {
+                // Se outro programa já mudou a prioridade, a escolha dele fica.
+                if p.priority() == BELOW_NORMAL {
+                    p.set_priority(entry.priority);
+                }
+            }
+        }
     }
 
     /// Quem passa para a frente recupera a prioridade na hora.
     fn favor_foreground(&mut self, now: &Snapshot) {
-        if self.lowered.is_empty() {
+        if !self.journal.entries.iter().any(|e| e.lowered) {
             return;
         }
         let Some(front) = now.name_of(win::foreground_pid()) else { return };
-        let pids: Vec<_> = self.lowered.iter().filter(|(_, n)| **n == front).map(|(p, _)| *p).collect();
-        for pid in pids {
-            self.lowered.remove(&pid);
-            for e in self.journal.entries.iter().filter(|e| e.pid == pid) {
-                if let Some(p) = Process::open(pid, e.created) {
-                    p.set_priority(e.priority);
-                }
-            }
+        let same_program: HashSet<_> =
+            now.processes.iter().filter(|p| p.name.to_lowercase() == front).map(|p| (p.pid, p.created)).collect();
+        self.restore_priority(|e| same_program.contains(&(e.pid, e.created)));
+    }
+
+    /// Fim do pico: devolve as prioridades e mantém os núcleos reservados.
+    fn relax(&mut self, total: f64) {
+        self.peak = false;
+        self.restore_priority(|_| true);
+        if self.locked() {
+            self.save_journal();
+            self.report(total, "pico encerrado; a trava continua ligada");
         }
     }
 
-    fn release(&mut self, reason: &str) {
-        self.reported.clear();
-        self.lowered.clear();
-        if self.journal.since == 0 {
+    fn unlock(&mut self, reason: &str) {
+        self.peak = false;
+        if !self.locked() {
             return;
         }
+        self.restore_priority(|_| true);
+        self.seen.clear();
         let journal = std::mem::take(&mut self.journal);
         let mut restored = 0;
         for e in &journal.entries {
-            if let Some(p) = Process::open(e.pid, e.created) {
+            if let Ok(p) = Process::open(e.pid, e.created) {
                 // Só desfaz o que ainda é nosso; mudanças feitas por outros ficam.
                 if p.affinity() == e.affinity & journal.mask {
                     p.set_affinity(e.affinity);
                 }
-                if p.priority() == BELOW_NORMAL {
-                    p.set_priority(e.priority);
-                }
                 restored += 1;
             }
         }
-        // Depois dos pais, os filhos que nasceram já limitados.
+        // Depois dos pais, os filhos que nasceram já limitados e ainda não foram vistos.
         for info in win::processes(&mut Vec::new()).iter().filter(|p| p.created >= journal.since) {
             if journal.entries.iter().any(|e| e.pid == info.pid && e.created == info.created) {
                 continue;
             }
-            let Some(p) = Process::open(info.pid, info.created) else { continue };
+            let Ok(p) = Process::open(info.pid, info.created) else { continue };
             let current = (p.affinity(), p.priority());
             if let Some(original) = journal.inherited(current.0, current.1, info.created, self.system_mask) {
                 if original != current {
@@ -302,23 +400,51 @@ impl Sentinel {
             }
         }
         let _ = fs::remove_file(&self.journal_path);
-        self.log.write(&format!("soltou {restored} processos ({reason})"));
+        self.save_stats();
+        self.log.write(&format!("trava desligada, {restored} processos soltos ({reason})"));
     }
 
-    fn save_journal(&self) -> bool {
-        let temp = self.journal_path.with_extension("tmp");
-        fs::write(&temp, self.journal.encode()).and_then(|_| fs::rename(&temp, &self.journal_path)).is_ok()
+    fn save_journal(&mut self) -> bool {
+        let saved = replace(&self.journal_path, &self.journal.encode());
+        if !saved && !self.save_failed {
+            self.log.write("não consegui gravar o estado; sem isso não limito nada");
+        }
+        self.save_failed = !saved;
+        saved
     }
 
-    fn report(&self, total: f64, verb: &str, who: &[String]) {
-        self.log.write(&format!(
-            "CPU em {total:.0}%, RAM livre {} MB: {verb} {}",
-            win::free_ram_mb(),
-            who.join(", ")
-        ));
+    fn save_stats(&self) {
+        replace(&self.stats_path, &self.stats.encode());
+    }
+
+    fn report(&self, total: f64, message: &str) {
+        self.log.write(&format!("CPU em {total:.0}%, RAM livre {} MB: {message}", win::free_ram_mb()));
     }
 }
 
-fn label(p: &Usage) -> String {
-    format!("{} (pid {}, {:.0}%)", p.name, p.pid, p.cpu)
+/// Troca o arquivo de uma vez: uma queda no meio não o deixa pela metade.
+fn replace(path: &Path, text: &str) -> bool {
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, text).and_then(|_| fs::rename(&temp, path)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_older_than_a_week_becomes_the_previous_one() {
+        let dir = std::env::temp_dir().join(format!("cpu-guard-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (current, previous) = (dir.join("cpu-guard.log"), dir.join("cpu-guard.old.log"));
+        fs::write(&current, "2026-01-01 10:00:00 antigo\n").unwrap();
+        let log = Log(current.clone());
+        log.write("primeira");
+        log.write("segunda");
+        let (new, old) = (fs::read_to_string(&current).unwrap(), fs::read_to_string(&previous).unwrap_or_default());
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(old, "2026-01-01 10:00:00 antigo\n");
+        assert_eq!(new.lines().count(), 2, "{new}");
+        assert!(new.contains("primeira") && new.contains("segunda"), "{new}");
+    }
 }

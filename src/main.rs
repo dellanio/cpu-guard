@@ -6,6 +6,9 @@ mod journal;
 mod policy;
 #[cfg(windows)]
 mod sentinel;
+mod stats;
+#[cfg(windows)]
+mod tray;
 #[cfg(windows)]
 mod win;
 
