@@ -20,6 +20,14 @@ jobs:
           $dlls = [regex]::Matches($exe, '[\w.-]+\.dll', 'IgnoreCase').Value | Sort-Object -Unique
           "DLLS: $($dlls -join ', ')"
           if ($dlls -match 'vcruntime|msvcp|api-ms-win-crt') { throw 'depende do runtime do Visual C++' }
+      - name: Conferir o ícone e o nome do exe
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target/release/cpu-guard.exe).Path
+          $shell = Add-Type -Name Shell -Namespace Win -PassThru -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);'
+          if ($shell::ExtractIconEx($exe, -1, $null, $null, 0) -lt 1) { throw 'exe sem ícone' }
+          $nome = (Get-Item $exe).VersionInfo.FileDescription
+          if ($nome -ne 'cpu-guard') { throw "nome errado no exe: '$nome'" }
       - name: Instalar e remover
         shell: powershell
         run: |
