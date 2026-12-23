@@ -1,5 +1,7 @@
 //! Estado original dos processos alterados, para desfazer tudo mesmo se o sentinela cair.
 
+use std::collections::HashSet;
+
 pub const NORMAL: u32 = 0x20;
 pub const BELOW_NORMAL: u32 = 0x4000;
 
@@ -10,6 +12,8 @@ pub struct Entry {
     pub created: u64,
     pub affinity: usize,
     pub priority: u32,
+    /// Está com a prioridade rebaixada por nós.
+    pub lowered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -25,7 +29,7 @@ impl Journal {
     pub fn encode(&self) -> String {
         let mut out = format!("cpu-guard {} {}\n", self.since, self.mask);
         for e in &self.entries {
-            out += &format!("{} {} {} {}\n", e.pid, e.created, e.affinity, e.priority);
+            out += &format!("{} {} {} {} {}\n", e.pid, e.created, e.affinity, e.priority, u8::from(e.lowered));
         }
         out
     }
@@ -43,10 +47,18 @@ impl Journal {
                     created: f.next()?.parse().ok()?,
                     affinity: f.next()?.parse().ok()?,
                     priority: f.next()?.parse().ok()?,
+                    // A versão anterior não gravava este campo e só registrava rebaixados.
+                    lowered: f.next() != Some("0"),
                 })
             })
             .collect();
         Some(Self { since, mask, entries })
+    }
+
+    /// Esquece processos que já fecharam. Os de afinidade própria ficam, porque os
+    /// filhos deles ainda podem depender dela em `inherited`.
+    pub fn prune(&mut self, alive: &HashSet<(u32, u64)>, system: usize) {
+        self.entries.retain(|e| alive.contains(&(e.pid, e.created)) || e.affinity != system);
     }
 
     /// No Windows, filhos herdam afinidade e prioridade baixa. Se o processo nasceu
@@ -78,8 +90,8 @@ mod tests {
     use super::*;
     fn sample() -> Journal {
         Journal { since: 134_000_000_000_000_000, mask: 0xFC, entries: vec![
-            Entry { pid: 10, created: 133_999_999_999_999_999, affinity: 0xFF, priority: 0x20 },
-            Entry { pid: 11, created: 5, affinity: 0x0F, priority: 0x40 },
+            Entry { pid: 10, created: 133_999_999_999_999_999, affinity: 0xFF, priority: 0x20, lowered: true },
+            Entry { pid: 11, created: 5, affinity: 0x0F, priority: 0x40, lowered: false },
         ] }
     }
     #[test]
@@ -112,5 +124,20 @@ mod tests {
         j.since = 100;
         assert_eq!(j.inherited(0xFC, 0x4000, 99, 0xFF), None); // nasceu antes
         assert_eq!(j.inherited(0xF0, 0x4000, 150, 0xFF), None); // máscara dele mesmo
+    }
+
+    #[test]
+    fn state_left_by_the_previous_version_is_still_understood() {
+        let j = Journal::decode("cpu-guard 100 252\n10 50 255 32\n").unwrap();
+        assert_eq!(j.entries, [Entry { pid: 10, created: 50, affinity: 0xFF, priority: 0x20, lowered: true }]);
+    }
+    #[test]
+    fn closed_processes_are_forgotten_unless_children_may_need_them() {
+        let mut j = sample();
+        j.prune(&HashSet::new(), 0xFF);
+        assert_eq!(j.entries.iter().map(|e| e.pid).collect::<Vec<_>>(), [11]); // 0x0F: afinidade própria
+        let mut j = sample();
+        j.prune(&HashSet::from([(10, 133_999_999_999_999_999)]), 0xFF);
+        assert_eq!(j.entries.len(), 2);
     }
 }

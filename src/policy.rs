@@ -1,39 +1,72 @@
 //! Decisões puras: quando agir, em quem e com quais núcleos. Nada aqui toca no Windows.
 
+use std::collections::HashMap;
+
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Action {
     None,
-    Throttle,
-    Release,
+    /// Pico: ligar a trava (se ainda não estiver) e baixar a prioridade dos mais pesados.
+    Peak,
+    /// O pico passou: devolver as prioridades, mantendo a trava.
+    Relax,
+    /// Calma prolongada: desligar a trava.
+    Unlock,
 }
 
-/// Decide pelo total da máquina, exigindo que a condição se sustente.
+pub struct Limits {
+    pub limit: f64,
+    pub release: f64,
+    pub hot_secs: f64,
+    pub cool_secs: f64,
+    pub lock_secs: f64,
+}
+
+/// Decide pelo total da máquina, exigindo que cada condição se sustente.
 pub struct Governor {
-    limit: f64,
-    release: f64,
-    hot_secs: f64,
-    cool_secs: f64,
+    limits: Limits,
     hot: f64,
     cool: f64,
-    active: bool,
+    busy: f64,
+    calm: f64,
+    peak: bool,
+    locked: bool,
 }
 
 impl Governor {
-    pub fn new(limit: f64, release: f64, hot_secs: f64, cool_secs: f64) -> Self {
-        Self { limit, release, hot_secs, cool_secs, hot: 0.0, cool: 0.0, active: false }
+    pub fn new(limits: Limits) -> Self {
+        Self { limits, hot: 0.0, cool: 0.0, busy: 0.0, calm: 0.0, peak: false, locked: false }
+    }
+
+    pub fn locked(&self) -> bool {
+        self.locked
     }
 
     pub fn step(&mut self, total: f64, dt: f64) -> Action {
-        self.hot = if total >= self.limit { self.hot + dt } else { 0.0 };
-        self.cool = if total < self.release { self.cool + dt } else { 0.0 };
-        if self.hot >= self.hot_secs && total >= self.limit {
-            self.hot = 0.0;
-            self.active = true;
-            return Action::Throttle;
+        let l = &self.limits;
+        let below = total < l.release;
+        self.hot = if total >= l.limit { self.hot + dt } else { 0.0 };
+        self.busy = if below { 0.0 } else { self.busy + dt };
+        self.cool = if below { self.cool + dt } else { 0.0 };
+        // Um soluço de um segundo não reinicia a contagem da trava; carga sustentada, sim.
+        if self.busy >= l.hot_secs {
+            self.calm = 0.0;
+        } else if below {
+            self.calm += dt;
         }
-        if self.active && self.cool >= self.cool_secs && total < self.release {
-            self.active = false;
-            return Action::Release;
+
+        if self.hot >= l.hot_secs {
+            self.hot = 0.0;
+            self.peak = true;
+            self.locked = true;
+            return Action::Peak;
+        }
+        if self.peak && self.cool >= l.cool_secs {
+            self.peak = false;
+            return Action::Relax;
+        }
+        if self.locked && !self.peak && self.calm >= l.lock_secs {
+            self.locked = false;
+            return Action::Unlock;
         }
         Action::None
     }
@@ -90,10 +123,43 @@ pub fn effective_release(configured: f64, cores: u32, reserved: u32) -> f64 {
     configured.min(ceiling(cores, reserved) - 10.0).max(5.0)
 }
 
+/// Quem está usando a CPU, somado por programa: os `top` maiores e o que sobra do total
+/// sem dono visível (processos que nasceram e fecharam entre duas medições).
+pub fn summary(usage: &[Usage], total: f64, top: usize) -> String {
+    let mut programs: HashMap<String, (&str, u32, f64)> = HashMap::new();
+    for p in usage {
+        let entry = programs.entry(p.name.to_lowercase()).or_insert((&p.name, 0, 0.0));
+        entry.1 += 1;
+        entry.2 += p.cpu;
+    }
+    let mut programs: Vec<_> = programs.into_values().collect();
+    programs.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let visible: f64 = programs.iter().map(|p| p.2).sum();
+    let (biggest, rest) = programs.split_at(programs.len().min(top));
+
+    let mut parts: Vec<_> = biggest
+        .iter()
+        .filter(|p| p.2 >= 1.0)
+        .map(|(name, count, cpu)| match count {
+            1 => format!("{name} {cpu:.0}%"),
+            n => format!("{name} x{n} {cpu:.0}%"),
+        })
+        .collect();
+    let others = rest.iter().map(|p| p.2).sum::<f64>();
+    for (label, cpu) in [("outros", others), ("sem dono visível", total - visible)] {
+        if cpu >= 1.0 {
+            parts.push(format!("{label} {cpu:.0}%"));
+        }
+    }
+    parts.join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn gov() -> Governor { Governor::new(90.0, 70.0, 2.0, 10.0) }
+    fn gov() -> Governor {
+        Governor::new(Limits { limit: 90.0, release: 70.0, hot_secs: 2.0, cool_secs: 10.0, lock_secs: 60.0 })
+    }
     fn u(pid: u32, name: &str, cpu: f64) -> Usage { Usage { pid, name: name.into(), cpu } }
 
     #[test]
@@ -102,23 +168,65 @@ mod tests {
         assert_eq!(g.step(100.0, 1.0), Action::None);
         assert_eq!(g.step(50.0, 1.0), Action::None);
         assert_eq!(g.step(100.0, 1.0), Action::None);
-        assert_eq!(g.step(100.0, 1.0), Action::Throttle);
+        assert!(!g.locked());
+        assert_eq!(g.step(100.0, 1.0), Action::Peak);
+        assert!(g.locked());
     }
     #[test]
-    fn throttles_again_while_still_hot() {
+    fn acts_again_while_still_hot() {
         let mut g = gov();
         let a: Vec<_> = (0..4).map(|_| g.step(95.0, 1.0)).collect();
-        assert_eq!(a, [Action::None, Action::Throttle, Action::None, Action::Throttle]);
+        assert_eq!(a, [Action::None, Action::Peak, Action::None, Action::Peak]);
     }
     #[test]
-    fn releases_only_after_sustained_calm() {
+    fn peak_ends_only_after_sustained_calm_and_the_lock_stays() {
         let mut g = gov();
         g.step(95.0, 2.0);
         for _ in 0..9 { assert_eq!(g.step(60.0, 1.0), Action::None); }
         assert_eq!(g.step(80.0, 1.0), Action::None); // zona morta zera a contagem
         for _ in 0..9 { assert_eq!(g.step(60.0, 1.0), Action::None); }
-        assert_eq!(g.step(60.0, 1.0), Action::Release);
-        assert_eq!(g.step(60.0, 20.0), Action::None);
+        assert_eq!(g.step(60.0, 1.0), Action::Relax);
+        assert!(g.locked());
+    }
+    #[test]
+    fn lock_ends_after_long_calm() {
+        let mut g = gov();
+        g.step(95.0, 2.0);
+        let actions: Vec<_> = (0..60).map(|_| g.step(30.0, 1.0)).filter(|a| *a != Action::None).collect();
+        assert_eq!(actions, [Action::Relax, Action::Unlock]);
+        assert!(!g.locked());
+        assert_eq!(g.step(30.0, 100.0), Action::None);
+    }
+    #[test]
+    fn lock_survives_sustained_load_but_not_a_one_second_blip() {
+        let run = |busy_secs: usize| {
+            let mut g = gov();
+            g.step(95.0, 2.0);
+            for _ in 0..50 { g.step(30.0, 1.0); }
+            for _ in 0..busy_secs { g.step(80.0, 1.0); }
+            for _ in 0..10 { g.step(30.0, 1.0); }
+            g.locked()
+        };
+        assert!(!run(1), "um soluço não deveria reiniciar a contagem");
+        assert!(run(2), "carga sustentada deveria reiniciar a contagem");
+    }
+    #[test]
+    fn new_peak_restarts_the_calm_count() {
+        let mut g = gov();
+        g.step(95.0, 2.0);
+        for _ in 0..50 { g.step(30.0, 1.0); }
+        assert_eq!(g.step(95.0, 2.0), Action::Peak);
+        for _ in 0..50 { g.step(30.0, 1.0); }
+        assert!(g.locked());
+    }
+    #[test]
+    fn summary_groups_by_program_and_shows_the_unexplained_rest() {
+        let all = [u(1, "node.exe", 20.0), u(2, "a.exe", 5.0), u(3, "node.exe", 10.4), u(4, "b.exe", 4.0)];
+        assert_eq!(summary(&all, 95.0, 2), "node.exe x2 30%, a.exe 5%, outros 4%, sem dono visível 56%");
+    }
+    #[test]
+    fn summary_hides_what_is_negligible() {
+        assert_eq!(summary(&[u(1, "a.exe", 94.0), u(2, "b.exe", 0.2)], 94.3, 5), "a.exe 94%");
     }
     #[test]
     fn hogs_come_heaviest_first_and_small_ones_are_left_alone() {

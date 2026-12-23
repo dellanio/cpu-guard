@@ -6,6 +6,7 @@ pub struct Config {
     pub release: f64,
     pub hot_secs: f64,
     pub cool_secs: f64,
+    pub lock_secs: f64,
     pub min_share: f64,
     /// `None` = calculado a partir do limite.
     pub reserved: Option<u32>,
@@ -30,17 +31,20 @@ pub const DEFAULT_TEXT: &str = "\
 limite=90
 # Segundos seguidos acima do limite antes de agir.
 segundos_para_agir=2
-# CPU total (%) abaixo da qual ele desfaz tudo.
+# CPU total (%) abaixo da qual ele considera que o pico passou.
 liberar=70
-# Segundos seguidos de calma antes de desfazer.
+# Segundos seguidos de calma antes de devolver a prioridade dos processos pesados.
 segundos_para_liberar=10
-# Ignora processos que usam menos que isto (% da maquina inteira).
+# Minutos de calma antes de devolver os nucleos reservados.
+minutos_de_trava=10
+# So perde prioridade quem usa pelo menos isto (% da maquina inteira).
 consumo_minimo=1
-# Nucleos que os processos pesados nao podem usar: auto ou um numero.
+# Nucleos reservados para o Windows durante a trava: auto ou um numero.
 nucleos_reservados=auto
 # sim = so registra o que faria, sem mexer em nada.
 somente_observar=nao
-# Programas que nunca devem ser limitados, separados por virgula. Ex.: obs64.exe, vlc.exe
+# Opcional: programas que nunca devem ser limitados. Ex.: obs64.exe, vlc.exe
+# Os essenciais do Windows ja estao protegidos.
 protegidos=
 ";
 
@@ -50,6 +54,7 @@ fn defaults() -> Config {
         release: 70.0,
         hot_secs: 2.0,
         cool_secs: 10.0,
+        lock_secs: 600.0,
         min_share: 1.0,
         reserved: None,
         observe: false,
@@ -83,6 +88,10 @@ fn apply(c: &mut Config, key: &str, value: &str) -> Option<()> {
         "liberar" => c.release = number(5.0, 95.0)?,
         "segundos_para_agir" => c.hot_secs = number(1.0, 60.0)?,
         "segundos_para_liberar" => c.cool_secs = number(1.0, 600.0)?,
+        "minutos_de_trava" => {
+            let minutes: f64 = value.replace(',', ".").parse().ok()?;
+            c.lock_secs = (0.0..=1440.0).contains(&minutes).then_some(minutes * 60.0)?;
+        }
         "consumo_minimo" => c.min_share = number(0.1, 50.0)?,
         "nucleos_reservados" if value == "auto" => c.reserved = None,
         "nucleos_reservados" => c.reserved = Some(value.parse().ok()?),
@@ -142,5 +151,13 @@ mod tests {
         let (c, w) = parse("limite=60\nliberar=80");
         assert_eq!((c.limit, c.release), (60.0, 40.0));
         assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn lock_time_is_read_in_minutes() {
+        assert_eq!(parse("").0.lock_secs, 600.0);
+        assert_eq!(parse("minutos_de_trava=2,5").0.lock_secs, 150.0);
+        assert_eq!(parse("minutos_de_trava=0.05").0.lock_secs, 3.0);
+        assert!(DEFAULT_TEXT.contains("minutos_de_trava=10"));
     }
 }

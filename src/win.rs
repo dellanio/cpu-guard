@@ -6,7 +6,7 @@ use std::ptr::null;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FILETIME, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, FILETIME, HANDLE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::SystemInformation::{
@@ -173,15 +173,23 @@ pub fn foreground_pid() -> u32 {
 
 pub struct Process(Handle);
 
+pub enum OpenError {
+    Denied,
+    /// Já fechou, ou o PID agora é de outro processo.
+    Gone,
+}
+
 impl Process {
-    /// Falha se não houver permissão ou se o PID já pertencer a outro processo.
-    pub fn open(pid: u32, created: u64) -> Option<Self> {
+    pub fn open(pid: u32, created: u64) -> Result<Self, OpenError> {
         let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
-        let handle = Handle::new(unsafe { OpenProcess(access, 0, pid) })?;
+        let Some(handle) = Handle::new(unsafe { OpenProcess(access, 0, pid) }) else {
+            let denied = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+            return Err(if denied { OpenError::Denied } else { OpenError::Gone });
+        };
         let mut t: [FILETIME; 4] = unsafe { zeroed() };
         let [c, e, k, u] = &mut t;
         let ok = unsafe { GetProcessTimes(handle.0, c, e, k, u) } != 0;
-        (ok && ticks(t[0]) == created).then_some(Self(handle))
+        if ok && ticks(t[0]) == created { Ok(Self(handle)) } else { Err(OpenError::Gone) }
     }
 
     pub fn affinity(&self) -> usize {
